@@ -219,7 +219,7 @@ To force real overlap, two copies of the 9b ran at once:
 ### What test 6 says
 
 1. **The waiting in layer split is real.** With one chat, the driver reported card 0 busy about 40% of the time and card 1 about 55%. Overlapping two copies recovered about half of the possible gain.
-2. **Guessing pays when the output repeats the input,** such as code edits. New writing needs a scout model, which was not tested.
+2. **Guessing pays when the output repeats the input,** such as code edits. New writing needs a scout model, tested in test 8.
 3. **For a model that fits on one card, one card uses the least energy per token.** Two cards were faster only with tensor split, and used about a third more energy per token.
 
 ### Limits of test 6
@@ -228,6 +228,96 @@ To force real overlap, two copies of the 9b ran at once:
 - The first 20b writing runs were thrown out: at temperature 0 the model got stuck repeating itself, which made guessing look three times faster. They were rerun at temperature 1.
 - One edit on the 9b stalled once for about 5 seconds in a trial run. It did not happen again and the cause was not found.
 - At temperature 0, some looping 20b texts, and a few outputs with short guesses, differed from the normal output.
+
+## Test 7: where the time goes, and two free fixes
+
+![Active and waiting time on two cards](two-card-timeline.svg)
+
+NVIDIA's profiler library (CUPTI) recorded the start and end of every piece of work on both cards while Ollama's own copy of llama.cpp ran. Tracing slowed writing by about 2 to 6%.
+
+### Writing one token, `gpt-oss:20b`, average of 100 tokens
+
+| Mode | Time per token | Card 0 on math | Card 1 on math | Neither card doing anything |
+|---|---|---|---|---|
+| Ollama, default placement | 14.0 ms | 31% | 45% | 2.6 ms |
+| Layer split | 12.1 ms | 36% | 53% | 0.8 ms |
+| Tensor split | 8.7 ms | 70% | 69% | 0.6 ms |
+
+- In layer split the two cards never worked at the same moment while writing.
+- In tensor split the cards combine their answers 49 times per token (twice per layer, plus once). That takes 1.1 to 1.3 ms, about 13 to 15% of the token. Part of it is one card waiting for the other.
+- `qwen3.5:9b` on one card alone was doing math 94% of the time.
+
+### Reading a 1,630-token prompt, `gpt-oss:20b`
+
+| Mode | Total | Card 0 on math | Card 1 on math | Card 1 copying |
+|---|---|---|---|---|
+| Ollama, default placement | 907 ms | 299 ms | 240 ms | 26 ms |
+| Layer split | 486 ms | 303 ms | 241 ms | 8 ms |
+| Tensor split | 958 ms | 305 ms | 308 ms | **555 ms** |
+
+- Tensor split reads slowly because of card 1's x1 slot: 0.9 GB went each way at about 1.6 GB/s. On the 9b, copying took 1,326 of 1,879 ms.
+- In layer split the cards overlapped for about 20% of the reading time. With Ollama's default placement they did not overlap at all.
+
+### Two wastes that settings can remove
+
+1. **Safety margin.** Ollama keeps 1 GB free per card, which pushed parts of the 20b into normal memory although it fits. `LLAMA_ARG_FIT_TARGET=300` lowers the margin to 300 MB.
+2. **Score transfer.** After every token in layer split, card 1 sends the scores for every possible token (0.8 to 1 MB) over the slow slot, which takes 0.5 to 0.6 ms. `LLAMA_ARG_BACKEND_SAMPLING=1` picks the token on the card instead. llama.cpp marks this option as experimental.
+
+`gpt-oss:20b` in Ollama on both cards, average of 3 runs, tokens/s:
+
+| Settings | Reading | Writing |
+|---|---|---|
+| Default | 1,910 | 71.4 |
+| Margin 300 MB | 3,453 | 83.9 |
+| Token picked on the card | 1,908 | 74.6 |
+| **Both** | **3,371** | **87.9** |
+
+The text was word for word the same in all four. In llama.cpp layer split, picking the token on the card gave 4% on the 9b and 6% on the 20b. It gave nothing in tensor split.
+
+**Do not set the 300 MB margin for everything.** With the 120b, that margin in Ollama was stopped by the memory guard in test 5. It can also fail if another program, such as WoW, needs card memory.
+
+### Scouts
+
+- **A guesser that remembers earlier answers** (`ngram-cache`, `qwen3.5:9b`, ten scripts in a row) went from 5.0% of tokens guessed in the first five to 9.4% in the last five. Only 13% of its later guesses were right, and writing was slower: 63 against 68 tokens/s.
+- **`ggml-org/Qwen3.5-0.8B-GGUF` Q8 and `magnitudedev/Qwen3.5-9B-DFlash-GGUF` Q8 would not load.** Both downloads matched their published checksums, but the files use a newer format than the llama.cpp inside Ollama 0.40.16 can read. Both were deleted.
+- Test 8 has a scout that loads.
+
+## Test 8: a scout model that loads
+
+`qwen3.5:0.8b` from Ollama's library (1.3 GB with its extras) loaded and guessed for `qwen3.5:9b`. The same four tasks as test 6, one run each, temperature 0, in tokens/s:
+
+| Setup | Edit A | Edit B | Script | Story |
+|---|---|---|---|---|
+| 9b alone on card 0 | 67 | 67 | 67 | 67 |
+| Scout on card 0, up to 8 guesses, only when at least 80% sure | 113 to 118 | 121 | 45 to 47 | 42 |
+| Scout on card 0, up to 16 guesses, at least 90% sure | **143** | **152** | 44 | 41 |
+| Scout on card 1, up to 8 guesses, at least 80% sure | 77 | not run | 24 | not run |
+
+- **Edits were about 1.7 to 2.3 times faster, and new writing was about 30 to 40% slower.** Test 6's free text-matching guesser was faster still on edits (230 and 435).
+- The edits came out word for word the same. The script changed partway through with the scout, and the story changed in one of two runs.
+- With 16 guesses, card energy fell by about 60% on the edits and rose by about 45% on the script. These are rough figures from short runs.
+- The scout took about 0.9 GB more on card 0.
+
+### Why a scout that guesses well still lost
+
+Time per round for the script, with up to 4 guesses, from the engine's own log. A round gave 3.3 tokens on average:
+
+| Step | Scout on card 0 | Scout on card 1 |
+|---|---|---|
+| Scout guesses | 19 ms | 36 ms |
+| Save an undo copy (89 MB) | 6 ms | 18 ms |
+| Check that finds a wrong guess, happened in 83% of rounds | 27 ms | 31 ms |
+| Check that is accepted | 30 ms | 42 ms |
+
+- **The 9b cannot undo part of a guess,** so one wrong guess means going back to the saved copy and checking again. The repeated checks took 4.5 of 15.5 seconds.
+- Estimate: without undo copies and repeats, the script would run at about 67 tokens/s, the same as no scout. The scout's own guessing time also has to shrink.
+- The 9b waits while the scout guesses, so putting the scout on card 1 did not make the cards overlap. It was slower on every step.
+
+### Built-in scouts
+
+Some models come with a small guessing part trained with them (MTP). The 0.8b has one, and it worked in this engine: 265 to 393 tokens/s on Edit A and 269 to 285 on the script, one run each.
+
+`qwen3.5:9b-mtp-q4_K_M` in Ollama's library is the same 9b file already on this PC plus a 2.4 GB guessing part. It has not been downloaded or tested. It may not fit on one card next to the 9b.
 
 ## How the numbers were taken
 
@@ -283,7 +373,7 @@ Leave vLLM until you want to serve many requests at once. That is its strength, 
 - How a model larger than normal memory and the cards together behaves when read from the SSD.
 - How the 120b compares on harder questions, since it got full marks on these.
 - Whether `tensor` mode stays reliable over very long outputs, or with other models.
-- Speeds with long contexts or WoW running, and token guessing with a scout model.
+- Speeds with long contexts or WoW running, and the 9b with its own built-in scout.
 - Vulkan, vLLM, Accelerate and ExLlamaV3 speeds on this PC. Those rows come from documentation only.
 - Whether a separate, newer llama.cpp build is faster than the copy inside Ollama.
 
