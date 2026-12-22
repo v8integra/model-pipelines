@@ -173,6 +173,62 @@ llama.cpp can keep experts in normal memory and hold recently used ones on the c
 - Windows also limits how much memory it will promise to programs. The page file grew by itself to allow for that, and went back afterwards.
 - A run with larger batches (2048) ended without a result, and the reason was not recorded. An Ollama run with fuller cards was stopped by the memory guard.
 
+## Test 6: filling the cards' idle time
+
+Two ideas, tested with the llama.cpp that ships with Ollama. Nothing was downloaded.
+
+### Token guessing from repeated text
+
+The engine looks for text that already appeared in the conversation, guesses that the next tokens will repeat it, and has the model check all the guesses in one pass (`--spec-type ngram-simple`, up to 48 guesses). Two code-edit tasks, each run twice, in tokens/s:
+
+| Setup | Edit A, normal | Edit A, guessing (55 to 63% right) | Edit B, normal | Edit B, guessing (93 to 97% right) |
+|---|---|---|---|---|
+| `qwen3.5:9b`, card 0 | 67 | 230 | 67 | 435 |
+| `qwen3.5:9b`, tensor | 91 | 171 | 91 | 296 |
+| `gpt-oss:20b`, layer | 83 | 131 | 84 | 211 |
+| `gpt-oss:20b`, tensor | 121 | 182 | 120 | 288 |
+
+- With temperature 0, every edit came out word for word the same with and without guessing.
+- Card energy per token on the edits fell by about 30 to 85%. These runs last 1 to 5 seconds, so treat the energy figures as rough.
+- **New writing did not gain:** 67 to 68 tokens/s on the 9b and 82 to 84 on the 20b, with or without guessing.
+- Shorter guesses (3-token match, 4 guesses) gave smaller gains on Edit B (148 on the 9b, 139 on the 20b) and still nothing on new writing.
+- The 9b cannot undo part of a wrong guess. The engine goes back to a saved copy and repeats the step.
+
+### Several chats at once
+
+Total tokens/s for all chats, with card energy in joules per token (second run of each):
+
+| Setup | 1 chat | 2 chats | 4 chats |
+|---|---|---|---|
+| `qwen3.5:9b`, card 0 only | 68 (3.2 J) | 126 (1.8 J) | 193 (1.2 J) |
+| `qwen3.5:9b`, layer | 66 (4.7 J) | 117 (2.7 J) | 183 (1.9 J) |
+| `qwen3.5:9b`, tensor | 91 (4.3 J) | 158 (2.5 J) | 236 (1.7 J) |
+| `gpt-oss:20b`, layer | 83 (2.7 J) | 129 (1.8 J) | 180 (1.6 J) |
+| `gpt-oss:20b`, tensor | 121 (2.9 J) | 188 (1.8 J) | 264 (1.4 J) |
+
+Each chat gets slower: with 4 chats, 45 to 66 tokens/s each. This gain comes from batching (one read of the weights serves several chats), not from the two cards overlapping.
+
+To force real overlap, two copies of the 9b ran at once:
+
+| Setup | Total tokens/s |
+|---|---|
+| One copy, layer split over both cards | 66 |
+| Two copies, both layer split over the same two cards | 95 to 102 |
+| Two copies, one card each | 134 |
+
+### What test 6 says
+
+1. **The waiting in layer split is real.** With one chat, the driver reported card 0 busy about 40% of the time and card 1 about 55%. Overlapping two copies recovered about half of the possible gain.
+2. **Guessing pays when the output repeats the input,** such as code edits. New writing needs a scout model, which was not tested.
+3. **For a model that fits on one card, one card uses the least energy per token.** Two cards were faster only with tensor split, and used about a third more energy per token.
+
+### Limits of test 6
+
+- Only two edit tasks and two writing tasks. Energy covers the two cards only, not the CPU or the rest of the PC.
+- The first 20b writing runs were thrown out: at temperature 0 the model got stuck repeating itself, which made guessing look three times faster. They were rerun at temperature 1.
+- One edit on the 9b stalled once for about 5 seconds in a trial run. It did not happen again and the cause was not found.
+- At temperature 0, some looping 20b texts, and a few outputs with short guesses, differed from the normal output.
+
 ## How the numbers were taken
 
 These notes cover tests 1 to 3.
@@ -227,7 +283,7 @@ Leave vLLM until you want to serve many requests at once. That is its strength, 
 - How a model larger than normal memory and the cards together behaves when read from the SSD.
 - How the 120b compares on harder questions, since it got full marks on these.
 - Whether `tensor` mode stays reliable over very long outputs, or with other models.
-- Speeds with long contexts, several requests at once, or WoW running.
+- Speeds with long contexts or WoW running, and token guessing with a scout model.
 - Vulkan, vLLM, Accelerate and ExLlamaV3 speeds on this PC. Those rows come from documentation only.
 - Whether a separate, newer llama.cpp build is faster than the copy inside Ollama.
 
